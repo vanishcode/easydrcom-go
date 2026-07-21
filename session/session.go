@@ -6,10 +6,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vanishcode/drcom-go/config"
-	"github.com/vanishcode/drcom-go/protocol/drcom"
-	"github.com/vanishcode/drcom-go/protocol/eap"
-	"github.com/vanishcode/drcom-go/util"
+	"github.com/vanishcode/easydrcom-go/config"
+	"github.com/vanishcode/easydrcom-go/protocol/drcom"
+	"github.com/vanishcode/easydrcom-go/protocol/eap"
+	"github.com/vanishcode/easydrcom-go/util"
 )
 
 const keepAliveInterval = 20 * time.Second

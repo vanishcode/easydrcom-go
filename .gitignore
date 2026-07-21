@@ -4,7 +4,7 @@
 *.dll
 *.so
 *.dylib
-drcom-go
+easydrcom-go
 
 # Test binary
 *.test

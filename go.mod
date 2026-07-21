@@ -1,4 +1,4 @@
-module github.com/vanishcode/drcom-go
+module github.com/vanishcode/easydrcom-go
 
 go 1.26.1
 

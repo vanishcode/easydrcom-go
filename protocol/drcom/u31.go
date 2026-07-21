@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/vanishcode/drcom-go/protocol/udp"
-	"github.com/vanishcode/drcom-go/util"
+	"github.com/vanishcode/easydrcom-go/protocol/udp"
+	"github.com/vanishcode/easydrcom-go/util"
 )
 
 var u31Log = util.NewLogger(util.SectionU31)

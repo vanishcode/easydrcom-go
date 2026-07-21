@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/google/gopacket/pcap"
-	"github.com/vanishcode/drcom-go/util"
+	"github.com/vanishcode/easydrcom-go/util"
 )
 
 const (

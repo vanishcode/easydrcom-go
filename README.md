@@ -1,4 +1,4 @@
-# DrCOM-Go
+# EasyDrcom-Go
 
 A Go implementation of the DrCOM campus network authentication client for Harbin Institute of Technology (Weihai). Rewritten from [EasyDrcom](https://github.com/coverxit/EasyDrcom) (C++).
 
@@ -15,17 +15,17 @@ Supports EAP/802.1X authentication and DrCOM U31/U62 keep-alive protocols.
 ## Build
 
 ```bash
-go build -o drcom-go .
+go build -o easydrcom-go .
 ```
 
 ## Usage
 
 ```bash
 # Run with default config (./config.yaml)
-sudo ./drcom-go
+sudo ./easydrcom-go
 
 # Run with custom config path
-sudo ./drcom-go -c /path/to/config.yaml
+sudo ./easydrcom-go -c /path/to/config.yaml
 ```
 
 Root/sudo is required for raw packet capture (802.1X).
@@ -79,15 +79,15 @@ remote:
 
 ### Authentication Modes
 
-| Mode | Protocol     | Use Case                          |
-|------|--------------|-----------------------------------|
-| 0    | EAP + U31    | Dormitory (802.1X + full DrCOM)   |
-| 1    | U31 only     | No EAP required                   |
+| Mode | Protocol     | Use Case                             |
+|------|--------------|--------------------------------------|
+| 0    | EAP + U31    | Dormitory (802.1X + full DrCOM)      |
+| 1    | U31 only     | No EAP required                      |
 | 2    | EAP + U62    | Dormitory (802.1X + keep-alive only) |
 
 ## Project Structure
 
-```
+```shell
 main.go                    CLI entry point, command loop
 config/config.go           YAML config parsing
 session/session.go         State machine, online/offline orchestration

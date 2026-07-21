@@ -5,7 +5,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/vanishcode/drcom-go/util"
+	"github.com/vanishcode/easydrcom-go/util"
 )
 
 const (

@@ -7,9 +7,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/vanishcode/drcom-go/config"
-	"github.com/vanishcode/drcom-go/session"
-	"github.com/vanishcode/drcom-go/util"
+	"github.com/vanishcode/easydrcom-go/config"
+	"github.com/vanishcode/easydrcom-go/session"
+	"github.com/vanishcode/easydrcom-go/util"
 )
 
 var log = util.NewLogger(util.SectionSYS)
@@ -18,7 +18,7 @@ func main() {
 	configPath := flag.String("c", "config.yaml", "path to config file")
 	flag.Parse()
 
-	fmt.Println("[DrCOM-Go v0.9 - Go rewrite of EasyDrcom for HITwh]")
+	fmt.Println("[EasyDrcom-Go v0.9 - Go rewrite of EasyDrcom for HITwh]")
 	fmt.Println()
 
 	log.Info("Loading config", "path", *configPath)
@@ -104,7 +104,7 @@ func main() {
 			return
 
 		case "help":
-			fmt.Println("DrCOM-Go v0.9 - Go rewrite of EasyDrcom for HITwh")
+			fmt.Println("EasyDrcom-Go v0.9 - Go rewrite of EasyDrcom for HITwh")
 			fmt.Println("Commands:")
 			fmt.Println("  online  - connect to network")
 			fmt.Println("  offline - disconnect from network")

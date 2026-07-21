@@ -16,11 +16,11 @@ go run . -c config.yaml   # run with config
 
 ## Architecture
 
-Go rewrite of EasyDrcom (`github.com/vanishcode/drcom-go`), a DrCOM campus network authentication client for HIT Weihai. Implements EAP/802.1X + DrCOM U31/U62 protocols.
+Go rewrite of EasyDrcom (`github.com/vanishcode/easydrcom-go`), a DrCOM campus network authentication client for HIT Weihai. Implements EAP/802.1X + DrCOM U31/U62 protocols.
 
 **Dependency flow:**
 
-```
+```sh
 main.go → session → protocol/{eap, drcom, udp} → util
                   → config → util
 ```
@@ -34,6 +34,7 @@ main.go → session → protocol/{eap, drcom, udp} → util
 - **`util/`** — Shared helpers: `log.go` (slog-based structured logger with section tags), `net.go` (NIC address discovery), `hex.go` (hex dump for debugging), `md5.go` (MD5 digest wrapper).
 
 **Auth mode mapping** (`General.Mode` in config):
+
 - `0` = EAP + U31 (dormitory)
 - `1` = U31 only (no EAP)
 - `2` = EAP + U62

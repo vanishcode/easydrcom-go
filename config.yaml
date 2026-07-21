@@ -1,4 +1,4 @@
-# DrCOM-Go config file
+# EasyDrcom-Go config file
 
 general:
   # Authentication mode: 0 = EAP + U31 (dormitory), 1 = U31 only, 2 = EAP + U62
@@ -13,7 +13,7 @@ general:
 local:
   # Network interface name (e.g., en0 on macOS, eth0 on Linux)
   nic: en0
-  hostname: "EasyDrcom for HITwh"
+  hostname: "EasyDrcom-Go for HITwh"
   kernel_version: "v0.9"
   # EAP pcap read timeout in milliseconds
   eap_timeout: 1000

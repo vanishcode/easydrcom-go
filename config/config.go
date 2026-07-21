@@ -5,7 +5,7 @@ import (
 	"net"
 	"os"
 
-	"github.com/vanishcode/drcom-go/util"
+	"github.com/vanishcode/easydrcom-go/util"
 	"gopkg.in/yaml.v3"
 )
 
