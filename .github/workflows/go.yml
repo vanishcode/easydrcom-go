@@ -21,11 +21,22 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install libpcap
-        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+      - name: Build and test without cgo
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build ./...
+          go test ./...
 
-      - name: Build
-        run: go build ./...
+      - name: Cross-compile for OpenWrt and macOS
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          GOOS=linux GOARCH=arm64 go build -o /dev/null .
+          GOOS=linux GOARCH=arm GOARM=7 go build -o /dev/null .
+          GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -o /dev/null .
+          GOOS=linux GOARCH=mips GOMIPS=softfloat go build -o /dev/null .
+          GOOS=darwin GOARCH=arm64 go build -o /dev/null .
 
       - name: Vet
         run: go vet ./...

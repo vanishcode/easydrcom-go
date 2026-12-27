@@ -31,7 +31,7 @@ func localSession(t *testing.T, port int) *Session {
 	return s
 }
 
-func TestU31DoesNotOpenPCAP(t *testing.T) {
+func TestU31DoesNotOpenEAPInterface(t *testing.T) {
 	s := localSession(t, 61440)
 	s.Close()
 	s.Close()
@@ -260,7 +260,7 @@ func TestRedialInterruptedOrSuppressed(t *testing.T) {
 func TestUnicastLogoffError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mac := []byte{2, 1, 2, 3, 4, 5}
-		e := &fakeEAP{logoffErr: errors.New("pcap write failed")}
+		e := &fakeEAP{logoffErr: errors.New("frame write failed")}
 		d := &fakeDealer{heartbeat: func(context.Context) error { return nil }}
 		s := &Session{dealer: d, eap: e, gatewayMAC: mac, logoffMAC: mac}
 		defer s.Close()

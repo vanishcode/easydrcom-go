@@ -5,12 +5,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/pcap"
 )
 
 type testHandle struct {
@@ -22,20 +20,33 @@ func (h *testHandle) WritePacketData(data []byte) error {
 	return nil
 }
 
-func (h *testHandle) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+func (h *testHandle) ReadPacketData(timeout time.Duration) ([]byte, error) {
 	if len(h.replies) == 0 {
-		return nil, gopacket.CaptureInfo{}, io.EOF
+		return nil, io.EOF
 	}
 	data := h.replies[0]
 	h.replies = h.replies[1:]
 	if data == nil {
-		time.Sleep(pollInterval)
-		return nil, gopacket.CaptureInfo{}, pcap.NextErrorTimeoutExpired
+		time.Sleep(timeout)
 	}
-	return data, gopacket.CaptureInfo{}, nil
+	return data, nil
 }
 
 func (h *testHandle) Close() {}
+
+func TestEAPReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, timeout := range []time.Duration{time.Millisecond, pollInterval + 7*time.Millisecond} {
+			h := &testHandle{replies: [][]byte{nil, nil}}
+			d := &Dealer{handle: h, timeout: timeout}
+			start := time.Now()
+			_, err := d.receive(t.Context(), nil, EAPCodeRequest, EAPTypeIdentity)
+			if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) != timeout {
+				t.Fatalf("got %v after %v, want timeout after %v", err, time.Since(start), timeout)
+			}
+		}
+	})
+}
 
 func TestEAPHandshake(t *testing.T) {
 	mac := []byte{2, 1, 2, 3, 4, 5}

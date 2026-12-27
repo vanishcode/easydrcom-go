@@ -15,7 +15,7 @@ local:
   nic: en0
   hostname: "EasyDrcom-Go for HITwh"
   kernel_version: "v0.9"
-  # EAP pcap read timeout in milliseconds
+  # EAP response timeout in milliseconds
   eap_timeout: 1000
   # UDP socket read timeout in milliseconds
   udp_timeout: 2000

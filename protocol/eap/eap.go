@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/pcap"
 	"github.com/vanishcode/easydrcom-go/util"
 )
 
@@ -16,7 +15,7 @@ const (
 	snapLen    = 1518
 	maxRetries = 2
 	retryDelay = 2 * time.Second
-	// Check cancellation between pcap reads, even with a long configured timeout.
+	// Bound cancellation latency even with a long configured timeout.
 	pollInterval = 100 * time.Millisecond
 )
 
@@ -27,11 +26,12 @@ var (
 
 type packetHandle interface {
 	WritePacketData([]byte) error
-	ReadPacketData() ([]byte, gopacket.CaptureInfo, error)
+	// ReadPacketData returns nil on an empty poll. A frame is valid until the next read.
+	ReadPacketData(time.Duration) ([]byte, error)
 	Close()
 }
 
-// Dealer handles 802.1X EAP authentication via pcap.
+// Dealer handles 802.1X EAP authentication on an Ethernet interface.
 type Dealer struct {
 	handle   packetHandle
 	timeout  time.Duration
@@ -58,19 +58,9 @@ func NewDealer(nic string, localMAC net.HardwareAddr, localIP net.IP, username, 
 	if len(username) == 0 || len(username) > maxUsername {
 		return nil, fmt.Errorf("EAP username must be 1-%d bytes", maxUsername)
 	}
-	timeout := time.Duration(eapTimeout) * time.Millisecond
-	handle, err := pcap.OpenLive(nic, snapLen, false, min(timeout, pollInterval))
+	handle, err := openPacketHandle(nic, localMAC)
 	if err != nil {
-		return nil, fmt.Errorf("pcap open %q: %w", nic, err)
-	}
-	if handle.LinkType() != 1 { // DLT_EN10MB
-		handle.Close()
-		return nil, fmt.Errorf("pcap: %q is not an Ethernet device", nic)
-	}
-	filter := fmt.Sprintf("ether dst %s and ether proto 0x888e", localMAC)
-	if err := handle.SetBPFFilter(filter); err != nil {
-		handle.Close()
-		return nil, fmt.Errorf("pcap filter: %w", err)
+		return nil, fmt.Errorf("open EAP interface %q: %w", nic, err)
 	}
 
 	identity := func(kind byte) []byte {
@@ -79,7 +69,7 @@ func NewDealer(nic string, localMAC net.HardwareAddr, localIP net.IP, username, 
 	}
 	return &Dealer{
 		handle:   handle,
-		timeout:  timeout,
+		timeout:  time.Duration(eapTimeout) * time.Millisecond,
 		localMAC: localMAC,
 		respID:   identity(0),
 		respMD5:  identity(0x0a),
@@ -123,7 +113,7 @@ func (d *Dealer) exchange(ctx context.Context, pkt []byte, wantCode, wantType by
 			return nil, ctx.Err()
 		}
 		if attempt == maxRetries {
-			return nil, fmt.Errorf("pcap exchange: %w", err)
+			return nil, fmt.Errorf("EAP exchange: %w", err)
 		}
 		log.Warn("EAP exchange failed, retrying", "attempt", attempt+1, "err", err)
 		select {
@@ -136,14 +126,15 @@ func (d *Dealer) exchange(ctx context.Context, pkt []byte, wantCode, wantType by
 
 func (d *Dealer) receive(ctx context.Context, pkt []byte, wantCode, wantType byte) (*EAPHeader, error) {
 	deadline := time.Now().Add(d.timeout)
-	for time.Now().Before(deadline) {
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, _, err := d.handle.ReadPacketData()
-		if err == pcap.NextErrorTimeoutExpired {
-			continue
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, os.ErrDeadlineExceeded
 		}
+		data, err := d.handle.ReadPacketData(min(remaining, pollInterval))
 		if err != nil {
 			return nil, err
 		}
@@ -176,7 +167,6 @@ func (d *Dealer) receive(ctx context.Context, pkt []byte, wantCode, wantType byt
 			return h, nil
 		}
 	}
-	return nil, pcap.NextErrorTimeoutExpired
 }
 
 func (d *Dealer) Start(gatewayMAC []byte) error {
