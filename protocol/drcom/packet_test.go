@@ -106,6 +106,7 @@ func TestParseLoginResponseErrors(t *testing.T) {
 
 func TestParseAliveResponse(t *testing.T) {
 	recv := make([]byte, 56)
+	recv[0] = CodeMisc
 	binary.LittleEndian.PutUint32(recv[32:36], 1000)
 	binary.LittleEndian.PutUint32(recv[44:48], 2000)
 	binary.LittleEndian.PutUint32(recv[48:52], 3000)
@@ -132,5 +133,25 @@ func TestFormatMAC(t *testing.T) {
 	}
 	if got := FormatMAC([]byte{1, 2}); got != "??:??:??:??:??:??" {
 		t.Fatalf("FormatMAC short = %q, want placeholder", got)
+	}
+}
+
+func TestParseShortLoginFailures(t *testing.T) {
+	for _, tc := range []struct {
+		reason byte
+		extra  []byte
+		mac    string
+	}{
+		{FailWrongPassword, nil, ""},
+		{FailNoMoney, nil, ""},
+		{FailWrongMAC, []byte{1, 2, 3, 4, 5, 6}, "01:02:03:04:05:06"},
+		{FailAlreadyOnline, []byte{10, 1, 2, 3, 0, 1, 2, 3, 4, 5}, "00:01:02:03:04:05"},
+	} {
+		packet := append([]byte{CodeLoginFailure, 0, 0, 0, tc.reason}, tc.extra...)
+		_, err := ParseLoginResponse(packet)
+		var failure *FailureInfo
+		if !errors.As(err, &failure) || failure.Reason != tc.reason || failure.MAC.String() != tc.mac {
+			t.Errorf("failure %d decoded as %v, want MAC %q", tc.reason, err, tc.mac)
+		}
 	}
 }

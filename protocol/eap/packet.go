@@ -42,72 +42,60 @@ func BuildEtherHeader(dstMAC, srcMAC []byte) []byte {
 	return hdr
 }
 
-// BuildEAPOLStart builds a 96-byte EAPOL-Start frame.
+// The fixed-size DrCOM frames are zero-padded after the EAPOL payload.
+func newFrame(dstMAC, srcMAC []byte, kind byte) []byte {
+	pkt := make([]byte, FrameSize)
+	copy(pkt, BuildEtherHeader(dstMAC, srcMAC))
+	pkt[EtherHeaderLen] = 1 // 802.1X-2001
+	pkt[EtherHeaderLen+1] = kind
+	return pkt
+}
+
 func BuildEAPOLStart(dstMAC, srcMAC []byte) []byte {
-	pkt := make([]byte, FrameSize)
-	copy(pkt, BuildEtherHeader(dstMAC, srcMAC))
-	pkt[EtherHeaderLen] = 0x01   // Version: 802.1X-2001
-	pkt[EtherHeaderLen+1] = EAPOLTypeStart
-	// Length = 0x0000
-	return pkt
+	return newFrame(dstMAC, srcMAC, EAPOLTypeStart)
 }
 
-// BuildEAPOLLogoff builds a 96-byte EAPOL-Logoff frame.
 func BuildEAPOLLogoff(dstMAC, srcMAC []byte) []byte {
-	pkt := make([]byte, FrameSize)
-	copy(pkt, BuildEtherHeader(dstMAC, srcMAC))
-	pkt[EtherHeaderLen] = 0x01   // Version: 802.1X-2001
-	pkt[EtherHeaderLen+1] = EAPOLTypeLogoff
-	// Length = 0x0000
+	return newFrame(dstMAC, srcMAC, EAPOLTypeLogoff)
+}
+
+func newResponse(dstMAC, srcMAC []byte, id, kind byte, length uint16) []byte {
+	pkt := newFrame(dstMAC, srcMAC, EAPOLTypeEAPPacket)
+	const off = EtherHeaderLen
+	binary.BigEndian.PutUint16(pkt[off+2:off+4], length)
+	pkt[off+4], pkt[off+5] = EAPCodeResponse, id
+	binary.BigEndian.PutUint16(pkt[off+6:off+8], length)
+	pkt[off+8] = kind
 	return pkt
 }
 
-// BuildResponseIdentity builds an EAP Response/Identity frame.
-// respID is the identity payload (username + suffix + IP).
+// BuildResponseIdentity returns nil if the identity cannot fit in a frame.
 func BuildResponseIdentity(dstMAC, srcMAC []byte, eapID byte, respID []byte) []byte {
-	pkt := make([]byte, FrameSize)
-	copy(pkt, BuildEtherHeader(dstMAC, srcMAC))
-
-	off := EtherHeaderLen
-	pkt[off] = 0x01              // Version
-	pkt[off+1] = EAPOLTypeEAPPacket
-
-	eapLen := uint16(5 + len(respID)) // 5 = code(1) + id(1) + length(2) + type(1)
-	binary.BigEndian.PutUint16(pkt[off+2:off+4], eapLen) // EAPOL length
-	pkt[off+4] = EAPCodeResponse
-	pkt[off+5] = eapID
-	binary.BigEndian.PutUint16(pkt[off+6:off+8], eapLen) // EAP length
-	pkt[off+8] = EAPTypeIdentity
-
-	copy(pkt[off+9:], respID)
+	const start = EtherHeaderLen + 9
+	if len(respID) > FrameSize-start {
+		return nil
+	}
+	pkt := newResponse(dstMAC, srcMAC, eapID, EAPTypeIdentity, uint16(5+len(respID)))
+	copy(pkt[start:], respID)
 	return pkt
 }
 
-// BuildResponseMD5Challenge builds an EAP Response/MD5-Challenge frame.
-// md5Value is the 16-byte MD5 response, extraData is the trailing identity.
+const md5ExtraOffset = EtherHeaderLen + 10 + MD5ValueSize
+
+// BuildResponseMD5Challenge returns nil for an invalid digest or oversized identity.
 func BuildResponseMD5Challenge(dstMAC, srcMAC []byte, eapID byte, md5Value []byte, extraData []byte) []byte {
-	pkt := make([]byte, FrameSize)
-	copy(pkt, BuildEtherHeader(dstMAC, srcMAC))
-
-	off := EtherHeaderLen
-	pkt[off] = 0x01              // Version
-	pkt[off+1] = EAPOLTypeEAPPacket
-
-	// EAP length = code(1) + id(1) + len(2) + type(1) + md5size(1) + md5(16) + extra
-	eapLen := uint16(6 + MD5ValueSize + len(extraData))
-	binary.BigEndian.PutUint16(pkt[off+2:off+4], eapLen)
-	pkt[off+4] = EAPCodeResponse
-	pkt[off+5] = eapID
-	binary.BigEndian.PutUint16(pkt[off+6:off+8], eapLen)
-	pkt[off+8] = EAPTypeMD5Challenge
-	pkt[off+9] = MD5ValueSize
-
-	copy(pkt[off+10:off+10+MD5ValueSize], md5Value)
-	copy(pkt[off+10+MD5ValueSize:], extraData)
+	if len(md5Value) != MD5ValueSize || len(extraData) > FrameSize-md5ExtraOffset {
+		return nil
+	}
+	length := uint16(6 + MD5ValueSize + len(extraData))
+	pkt := newResponse(dstMAC, srcMAC, eapID, EAPTypeMD5Challenge, length)
+	pkt[EtherHeaderLen+9] = MD5ValueSize
+	copy(pkt[EtherHeaderLen+10:md5ExtraOffset], md5Value)
+	copy(pkt[md5ExtraOffset:], extraData)
 	return pkt
 }
 
-// ParseEAPHeader extracts key fields from a received EAP frame.
+// EAPHeader holds key fields from a received EAP frame.
 type EAPHeader struct {
 	EAPOLType    byte
 	EAPCode      byte
@@ -118,41 +106,52 @@ type EAPHeader struct {
 	MD5Value     []byte
 }
 
-// ParseEAPHeader parses the EAP header from raw Ethernet frame bytes.
+// ParseEAPHeaderFrom validates both length fields before inspecting the body.
+// Ethernet padding is outside the EAPOL payload and cannot complete a challenge.
 func ParseEAPHeaderFrom(data []byte) *EAPHeader {
-	if len(data) < EtherHeaderLen+10 {
+	const off = EtherHeaderLen
+	if len(data) < off+8 || binary.BigEndian.Uint16(data[12:14]) != EtherType8021X || data[off+1] != EAPOLTypeEAPPacket {
 		return nil
 	}
-	off := EtherHeaderLen
+	length := binary.BigEndian.Uint16(data[off+2 : off+4])
+	if length < 4 || int(length) > len(data)-off-4 || binary.BigEndian.Uint16(data[off+6:off+8]) != length {
+		return nil
+	}
 	h := &EAPHeader{
 		EAPOLType: data[off+1],
 		EAPCode:   data[off+4],
 		EAPID:     data[off+5],
-		EAPLength: binary.BigEndian.Uint16(data[off+6 : off+8]),
-		EAPType:   data[off+8],
+		EAPLength: length,
 	}
-	if len(data) >= off+10+MD5ValueSize {
-		h.MD5ValueSize = data[off+9]
-		h.MD5Value = make([]byte, MD5ValueSize)
-		copy(h.MD5Value, data[off+10:off+10+MD5ValueSize])
+	switch h.EAPCode {
+	case EAPCodeSuccess, EAPCodeFailure:
+		// RFC 3748 section 4.2: terminal packets have no Type or Type-Data.
+		if length != 4 {
+			return nil
+		}
+	case EAPCodeRequest, EAPCodeResponse:
+		if length < 5 {
+			return nil
+		}
+		h.EAPType = data[off+8]
+		if h.EAPType == EAPTypeMD5Challenge {
+			if length < 6+MD5ValueSize || data[off+9] != MD5ValueSize {
+				return nil
+			}
+			h.MD5ValueSize = MD5ValueSize
+			h.MD5Value = append([]byte(nil), data[off+10:off+10+MD5ValueSize]...)
+		}
+	default:
+		return nil
 	}
 	return h
 }
 
-// ExtractNotification extracts a notification string from an EAP packet.
+// ExtractNotification returns the message of a complete Notification request.
 func ExtractNotification(data []byte) string {
-	off := EtherHeaderLen
-	if len(data) < off+9 {
+	h := ParseEAPHeaderFrom(data)
+	if h == nil || h.EAPCode != EAPCodeRequest || h.EAPType != EAPTypeNotification {
 		return ""
 	}
-	eapLen := binary.BigEndian.Uint16(data[off+6 : off+8])
-	if eapLen <= 5 {
-		return ""
-	}
-	msgLen := int(eapLen) - 5
-	start := off + 9
-	if start+msgLen > len(data) {
-		msgLen = len(data) - start
-	}
-	return string(data[start : start+msgLen])
+	return string(data[EtherHeaderLen+9 : EtherHeaderLen+4+int(h.EAPLength)])
 }

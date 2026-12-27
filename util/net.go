@@ -13,8 +13,8 @@ func GetNICAddrs(name string) (mac net.HardwareAddr, ip net.IP, err error) {
 	}
 
 	mac = iface.HardwareAddr
-	if len(mac) == 0 {
-		return nil, nil, fmt.Errorf("interface %q: no MAC address", name)
+	if len(mac) != 6 {
+		return nil, nil, fmt.Errorf("interface %q: expected a 6-byte Ethernet MAC address", name)
 	}
 
 	addrs, err := iface.Addrs()

@@ -1,8 +1,11 @@
 package udp
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/vanishcode/easydrcom-go/util"
@@ -16,87 +19,119 @@ const (
 
 var log = util.NewLogger(util.SectionSYS)
 
-// Dealer handles UDP communication with the DrCOM gateway.
+// Dealer handles one outstanding request at a time.
 type Dealer struct {
 	conn    *net.UDPConn
-	gateway *net.UDPAddr
+	gateway netip.AddrPort
 	timeout time.Duration
 }
 
-// NewDealer creates a UDP dealer bound to localIP, targeting gatewayIP:port.
+// NewDealer binds the socket before EAP, when the gateway may still be unreachable.
 func NewDealer(gatewayIP string, gatewayPort int, localIP string, timeoutMs int) (*Dealer, error) {
-	gw := &net.UDPAddr{
-		IP:   net.ParseIP(gatewayIP),
-		Port: gatewayPort,
+	gateway, err := netip.ParseAddr(gatewayIP)
+	if err != nil || !gateway.Is4() || gateway.IsUnspecified() {
+		return nil, fmt.Errorf("invalid gateway IPv4 address %q", gatewayIP)
 	}
-
-	local := &net.UDPAddr{
-		IP:   net.ParseIP(localIP),
-		Port: 0,
+	if gatewayPort < 1 || gatewayPort > 65535 {
+		return nil, fmt.Errorf("invalid gateway port %d", gatewayPort)
 	}
-
-	conn, err := net.ListenUDP("udp4", local)
+	local := net.ParseIP(localIP).To4()
+	if local == nil {
+		return nil, fmt.Errorf("invalid local IPv4 address %q", localIP)
+	}
+	if timeoutMs <= 0 || timeoutMs > 1<<31-1 {
+		return nil, fmt.Errorf("invalid UDP timeout %d ms", timeoutMs)
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: local})
 	if err != nil {
 		return nil, fmt.Errorf("udp listen: %w", err)
 	}
 
 	return &Dealer{
 		conn:    conn,
-		gateway: gw,
+		gateway: netip.AddrPortFrom(gateway, uint16(gatewayPort)),
 		timeout: time.Duration(timeoutMs) * time.Millisecond,
 	}, nil
 }
 
-// Close closes the underlying UDP connection.
 func (d *Dealer) Close() error {
 	return d.conn.Close()
 }
 
-// Send sends data to the gateway and returns the response.
-// It sets a read deadline based on the configured timeout.
+// Send exchanges one datagram with the gateway.
 func (d *Dealer) Send(data []byte) ([]byte, error) {
-	_, err := d.conn.WriteToUDP(data, d.gateway)
-	if err != nil {
+	return d.SendContext(context.Background(), data)
+}
+
+// SendContext ignores other senders without extending the original deadline.
+func (d *Dealer) SendContext(ctx context.Context, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.conn.SetDeadline(time.Now().Add(d.timeout)); err != nil {
+		return nil, fmt.Errorf("udp deadline: %w", err)
+	}
+	// Interrupt blocked I/O on cancellation. Join the callback before another
+	// request (in particular logout) can set a new deadline on this socket.
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			d.conn.SetDeadline(time.Now())
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
+	if _, err := d.conn.WriteToUDPAddrPort(data, d.gateway); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("udp send: %w", err)
 	}
 
-	d.conn.SetReadDeadline(time.Now().Add(d.timeout))
-
-	var result []byte
+	// An extra byte distinguishes an exact fit from a truncated datagram.
+	buf := make([]byte, bufSize+1)
 	for {
-		buf := make([]byte, bufSize)
-		n, _, err := d.conn.ReadFromUDP(buf)
+		n, from, err := d.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				if len(result) > 0 {
-					return result, nil
-				}
-				return nil, fmt.Errorf("udp recv: timeout")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			return nil, fmt.Errorf("udp recv: %w", err)
 		}
-		result = append(result, buf[:n]...)
-		if n < bufSize {
-			break
+		if from != d.gateway {
+			continue
 		}
+		if n == 0 || n > bufSize {
+			return nil, fmt.Errorf("udp recv: invalid datagram size (expected 1-%d bytes)", bufSize)
+		}
+		return buf[:n], nil
 	}
-
-	return result, nil
 }
 
-// SendWithRetry sends data and retries up to maxRetries on failure.
 func (d *Dealer) SendWithRetry(data []byte) ([]byte, error) {
-	var lastErr error
-	for i := 0; i <= maxRetries; i++ {
-		resp, err := d.Send(data)
-		if err == nil {
-			return resp, nil
+	return d.SendWithRetryContext(context.Background(), data)
+}
+
+// SendWithRetryContext retries transport errors, never malformed replies.
+func (d *Dealer) SendWithRetryContext(ctx context.Context, data []byte) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := d.SendContext(ctx, data)
+		var opErr *net.OpError
+		if err == nil || !errors.As(err, &opErr) || errors.Is(err, net.ErrClosed) {
+			return resp, err
 		}
-		lastErr = err
-		if i < maxRetries {
-			log.Warn("UDP send failed, retrying", "attempt", i+1, "err", err)
-			time.Sleep(retryDelay)
+		if attempt == maxRetries {
+			return nil, fmt.Errorf("udp send failed after %d retries: %w", maxRetries, err)
+		}
+		log.Warn("UDP send failed, retrying", "attempt", attempt+1, "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(retryDelay):
 		}
 	}
-	return nil, fmt.Errorf("udp send failed after %d retries: %w", maxRetries, lastErr)
 }

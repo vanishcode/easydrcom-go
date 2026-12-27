@@ -8,20 +8,21 @@ import (
 
 // Packet codes.
 const (
-	CodeStartRequest   = 0x01
-	CodeStartResponse  = 0x02
-	CodeLoginAuth      = 0x03
-	CodeLoginSuccess   = 0x04
-	CodeLoginFailure   = 0x05
-	CodeLogoutAuth     = 0x06
-	CodeMisc           = 0x07
-	CodeNotification   = 0x4d
-	CodeAliveRequest   = 0xFF
+	CodeStartRequest  = 0x01
+	CodeStartResponse = 0x02
+	CodeLoginAuth     = 0x03
+	CodeLoginSuccess  = 0x04
+	CodeLoginFailure  = 0x05
+	CodeLogoutAuth    = 0x06
+	CodeMisc          = 0x07
+	CodeNotification  = 0x4d
+	CodeAliveRequest  = 0xFF
 )
 
 // Misc step constants.
 const (
 	MiscStep1 = 0x01
+	MiscStep2 = 0x02
 	MiscStep3 = 0x03
 	MiscStep4 = 0x04
 	MiscFile  = 0x06
@@ -69,7 +70,7 @@ func ParseStartResponse(recv []byte) ([]byte, error) {
 type LoginResult struct {
 	AuthInfo  []byte // 16 bytes, used for keep-alive
 	TotalTime uint32 // minutes
-	TotalFlux uint32 // bytes
+	TotalFlux uint32 // KiB
 	Balance   uint32
 }
 
@@ -83,12 +84,18 @@ type FailureInfo struct {
 func (f *FailureInfo) Error() string {
 	switch f.Reason {
 	case FailAlreadyOnline:
+		if f.IP == nil || f.MAC == nil {
+			return "already online"
+		}
 		return fmt.Sprintf("already online at IP %s, MAC %s", f.IP, f.MAC)
 	case FailWrongPassword:
 		return "wrong username or password"
 	case FailNoMoney:
 		return "insufficient balance"
 	case FailWrongMAC:
+		if f.MAC == nil {
+			return "wrong MAC"
+		}
 		return fmt.Sprintf("wrong MAC, expected %s", f.MAC)
 	default:
 		return fmt.Sprintf("unknown failure: 0x%02x", f.Reason)
@@ -97,15 +104,18 @@ func (f *FailureInfo) Error() string {
 
 // ParseLoginResponse parses a login auth response.
 func ParseLoginResponse(recv []byte) (*LoginResult, error) {
-	if len(recv) < 39 {
+	if len(recv) < 5 {
 		return nil, fmt.Errorf("login response too short: %d", len(recv))
 	}
 
 	if recv[0] == CodeLoginFailure {
 		info := &FailureInfo{Reason: recv[4]}
-		if len(recv) >= 15 {
+		switch {
+		case info.Reason == FailAlreadyOnline && len(recv) >= 15:
 			info.IP = net.IP(recv[5:9])
 			info.MAC = net.HardwareAddr(recv[9:15])
+		case info.Reason == FailWrongMAC && len(recv) >= 11:
+			info.MAC = net.HardwareAddr(recv[5:11])
 		}
 		return nil, info
 	}
@@ -114,6 +124,9 @@ func ParseLoginResponse(recv []byte) (*LoginResult, error) {
 		return nil, fmt.Errorf("unexpected login response code: 0x%02x", recv[0])
 	}
 
+	if len(recv) < 39 {
+		return nil, fmt.Errorf("login success too short: %d", len(recv))
+	}
 	r := &LoginResult{
 		AuthInfo: make([]byte, 16),
 	}
@@ -128,7 +141,7 @@ func ParseLoginResponse(recv []byte) (*LoginResult, error) {
 type AliveInfo struct {
 	OnlineTime uint32 // seconds
 	TotalTime  uint32 // minutes
-	TotalFlux  uint32 // bytes
+	TotalFlux  uint32 // KiB
 	Balance    uint32
 }
 
@@ -136,6 +149,9 @@ type AliveInfo struct {
 func ParseAliveResponse(recv []byte) (*AliveInfo, error) {
 	if len(recv) < 56 {
 		return nil, fmt.Errorf("alive response too short: %d", len(recv))
+	}
+	if recv[0] != CodeMisc || recv[5] != 0 {
+		return nil, fmt.Errorf("unexpected alive response: code=%#x step=%#x", recv[0], recv[5])
 	}
 	return &AliveInfo{
 		OnlineTime: binary.LittleEndian.Uint32(recv[32:36]),

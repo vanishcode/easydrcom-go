@@ -118,10 +118,10 @@ func TestParseEAPHeaderFromTooShort(t *testing.T) {
 
 func TestExtractNotification(t *testing.T) {
 	msg := []byte("userid error1")
-	pkt := make([]byte, EtherHeaderLen+9+len(msg))
-	off := EtherHeaderLen
-	binary.BigEndian.PutUint16(pkt[off+6:off+8], uint16(5+len(msg)))
-	copy(pkt[off+9:], msg)
+	pkt := eapFrame(EAPCodeRequest, 3, append([]byte{EAPTypeNotification}, msg...)...)
+	if got := ExtractNotification(pkt[:len(pkt)-1]); got != "" {
+		t.Fatalf("truncated notification = %q", got)
+	}
 
 	if got := ExtractNotification(pkt); got != string(msg) {
 		t.Fatalf("notification = %q, want %q", got, msg)
@@ -134,11 +134,52 @@ func TestExtractNotificationWithShortFrame(t *testing.T) {
 	}
 }
 
-func TestSafeType(t *testing.T) {
-	if got := safeType(nil); got != 0xFF {
-		t.Fatalf("safeType(nil) = 0x%02x, want 0xFF", got)
+func eapFrame(code, id byte, data ...byte) []byte {
+	pkt := BuildEtherHeader(nil, nil)
+	n := byte(4 + len(data))
+	pkt = append(pkt, 1, EAPOLTypeEAPPacket, 0, n, code, id, 0, n)
+	return append(pkt, data...)
+}
+
+func TestParseUnpaddedEAP(t *testing.T) {
+	for _, packet := range [][]byte{
+		eapFrame(EAPCodeSuccess, 12), eapFrame(EAPCodeFailure, 12),
+		eapFrame(EAPCodeRequest, 12, EAPTypeIdentity),
+	} {
+		if h := ParseEAPHeaderFrom(packet); h == nil || h.EAPID != 12 || h.EAPCode != packet[18] {
+			t.Errorf("got %+v for unpadded frame %x", h, packet)
+		}
 	}
-	if got := safeType(&EAPHeader{EAPOLType: 0x01}); got != 0x01 {
-		t.Fatalf("safeType(header) = 0x%02x, want 0x01", got)
+}
+
+func TestParseEAPRejectsInvalidLengths(t *testing.T) {
+	valid := BuildResponseMD5Challenge(nil, nil, 31, make([]byte, 16), nil)
+	for _, test := range []struct {
+		field int
+		value byte
+	}{{12, 0}, {17, 255}, {21, 2}, {21, 23}, {23, 8}} {
+		bad := bytes.Clone(valid)
+		bad[test.field] = test.value
+		if h := ParseEAPHeaderFrom(bad); h != nil {
+			t.Errorf("accepted field %d = %d", test.field, test.value)
+		}
+	}
+	for i := 0; i < EtherHeaderLen+10+MD5ValueSize; i++ {
+		if h := ParseEAPHeaderFrom(valid[:i]); h != nil {
+			t.Fatalf("accepted truncated challenge of length %d", i)
+		}
+	}
+}
+
+func TestEAPBuilderLimits(t *testing.T) {
+	extra := make([]byte, FrameSize-md5ExtraOffset)
+	digest := make([]byte, MD5ValueSize)
+	if h := ParseEAPHeaderFrom(BuildResponseMD5Challenge(nil, nil, 1, digest, extra)); h == nil {
+		t.Error("maximum identity did not fit in MD5 response")
+	}
+	if BuildResponseMD5Challenge(nil, nil, 1, digest, append(extra, 0)) != nil ||
+		BuildResponseMD5Challenge(nil, nil, 1, digest[:15], nil) != nil ||
+		BuildResponseIdentity(nil, nil, 1, make([]byte, FrameSize)) != nil {
+		t.Error("builder silently truncated or padded an invalid field")
 	}
 }

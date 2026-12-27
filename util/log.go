@@ -21,8 +21,6 @@ type Logger struct {
 // NewLogger creates a Logger with the given section name.
 func NewLogger(section string) *Logger {
 	return &Logger{
-		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			Level: slog.LevelDebug,
-		})).With("section", section),
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)).With("section", section),
 	}
 }

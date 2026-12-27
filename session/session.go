@@ -1,7 +1,9 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -12,7 +14,11 @@ import (
 	"github.com/vanishcode/easydrcom-go/util"
 )
 
-const keepAliveInterval = 20 * time.Second
+const (
+	keepAliveInterval = 20 * time.Second
+	redialDelay       = 5 * time.Second
+	logoutTimeout     = 5 * time.Second
+)
 
 var (
 	broadcastMAC = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
@@ -46,258 +52,253 @@ func (s State) String() string {
 	}
 }
 
-// Session manages the authentication lifecycle.
-type Session struct {
-	cfg *config.Config
-	eap *eap.Dealer
-	u31 *drcom.U31Dealer
-	u62 *drcom.U62Dealer
-
-	mu     sync.Mutex
-	state  State
-	cancel context.CancelFunc // cancels the online goroutine
-	done   chan struct{}      // closed when online goroutine exits
+type eapClient interface {
+	Authenticate(context.Context, []byte) error
+	SendLogoff([]byte) error
+	Close()
 }
 
-// New creates a new Session from the given config.
+type drcomClient interface {
+	Close() error
+	KeepAlive(context.Context) error
+	ResetKeepAlive()
+}
+
+// Each online run owns the protocol clients until it finishes logging out.
+type run struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error // logout result, readable once done is closed
+}
+
+// Session manages the authentication lifecycle.
+type Session struct {
+	eap        eapClient
+	dealer     drcomClient
+	u31        *drcom.U31Dealer // only U31 performs DrCOM login/logout
+	autoRedial bool
+	gatewayMAC []byte
+	logoffMAC  []byte
+
+	mu        sync.Mutex
+	state     State
+	active    *run
+	closed    bool
+	closeOnce sync.Once
+}
+
 func New(cfg *config.Config) (*Session, error) {
-	eapDealer, err := eap.NewDealer(
-		cfg.Local.NIC, cfg.Local.MAC, cfg.Local.IP,
-		cfg.General.UserName, cfg.General.PassWord,
-		cfg.Local.EAPTimeout,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("eap dealer: %w", err)
-	}
-
-	s := &Session{
-		cfg:   cfg,
-		eap:   eapDealer,
-		state: StateOffline,
-	}
-
+	s := &Session{autoRedial: cfg.General.AutoRedial}
 	mac := cfg.EffectiveMAC()
-	username := cfg.EffectiveUserName()
-	password := cfg.EffectivePassWord()
-
-	if cfg.General.Mode <= 1 {
-		u31, err := drcom.NewU31Dealer(mac, cfg.Local.IP, username, password,
-			cfg.Remote.IP, cfg.Remote.Port,
-			cfg.Local.HostName, cfg.Local.KernelVersion,
-			cfg.Local.UDPTimeout)
+	switch cfg.General.Mode {
+	case config.ModeEAPU31, config.ModeU31:
+		u31, err := drcom.NewU31Dealer(mac, cfg.Local.IP, cfg.EffectiveUserName(), cfg.EffectivePassWord(),
+			cfg.Remote.IP, cfg.Remote.Port, cfg.Local.HostName, cfg.Local.KernelVersion, cfg.Local.UDPTimeout)
 		if err != nil {
-			eapDealer.Close()
 			return nil, fmt.Errorf("u31 dealer: %w", err)
 		}
-		s.u31 = u31
-	} else {
-		u62, err := drcom.NewU62Dealer(mac, cfg.Local.IP,
-			cfg.Remote.IP, cfg.Remote.Port,
-			cfg.Local.UDPTimeout)
+		s.dealer, s.u31 = u31, u31
+	case config.ModeEAPU62:
+		u62, err := drcom.NewU62Dealer(mac, cfg.Local.IP, cfg.Remote.IP, cfg.Remote.Port, cfg.Local.UDPTimeout)
 		if err != nil {
-			eapDealer.Close()
 			return nil, fmt.Errorf("u62 dealer: %w", err)
 		}
-		s.u62 = u62
+		s.dealer = u62
+	default:
+		return nil, fmt.Errorf("invalid authentication mode %d", cfg.General.Mode)
 	}
 
+	if cfg.General.Mode != config.ModeU31 {
+		e, err := eap.NewDealer(cfg.Local.NIC, cfg.Local.MAC, cfg.Local.IP,
+			cfg.General.UserName, cfg.General.PassWord, cfg.Local.EAPTimeout)
+		if err != nil {
+			s.dealer.Close()
+			return nil, fmt.Errorf("eap dealer: %w", err)
+		}
+		s.eap = e
+		s.gatewayMAC, s.logoffMAC = cfg.Remote.MAC, cfg.Remote.MAC
+		if cfg.Remote.UseBroadcast {
+			s.gatewayMAC, s.logoffMAC = broadcastMAC, nearestMAC
+		}
+	}
 	return s, nil
 }
 
-// Close releases all resources.
+// Close prevents future logins and joins any ongoing logout before closing I/O.
 func (s *Session) Close() {
-	s.eap.Close()
-	if s.u31 != nil {
-		s.u31.Close()
-	}
-	if s.u62 != nil {
-		s.u62.Close()
-	}
+	s.closeOnce.Do(func() {
+		if err := s.stop(true); err != nil {
+			log.Warn("Logout failed on close", "err", err)
+		}
+		if s.eap != nil {
+			s.eap.Close()
+		}
+		if err := s.dealer.Close(); err != nil {
+			log.Warn("Failed to close UDP socket", "err", err)
+		}
+	})
 }
 
-// State returns the current session state.
 func (s *Session) GetState() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state
 }
 
-func (s *Session) setState(st State) {
-	s.mu.Lock()
-	s.state = st
-	s.mu.Unlock()
-}
-
-// gatewayMAC returns the MAC to use for EAP frames.
-func (s *Session) gatewayMAC() []byte {
-	if s.cfg.Remote.UseBroadcast {
-		return broadcastMAC
-	}
-	return s.cfg.Remote.MAC
-}
-
-// GoOnline starts the authentication process in a goroutine.
-// Returns an error if already online or processing.
+// GoOnline starts authentication in the background.
 func (s *Session) GoOnline() error {
 	s.mu.Lock()
-	if s.state != StateOffline {
-		st := s.state
-		s.mu.Unlock()
-		return fmt.Errorf("cannot go online from state %s", st)
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("session is closed")
 	}
-	s.state = StateOnlineProcessing
+	if s.active != nil {
+		return fmt.Errorf("cannot go online from state %s", s.state)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	s.done = make(chan struct{})
-	s.mu.Unlock()
-
-	go s.onlineLoop(ctx)
+	r := &run{cancel: cancel, done: make(chan struct{})}
+	s.state, s.active = StateOnlineProcessing, r
+	go s.onlineLoop(ctx, r)
 	return nil
 }
 
-// GoOffline initiates the offline process and blocks until complete.
+// GoOffline cancels authentication, keep-alive or redial and waits for logout.
 func (s *Session) GoOffline() error {
+	return s.stop(false)
+}
+
+func (s *Session) stop(closing bool) error {
 	s.mu.Lock()
-	if s.state != StateOnline && s.state != StateOnlineProcessing {
-		st := s.state
+	if closing {
+		s.closed = true
+	}
+	r := s.active
+	if r == nil {
 		s.mu.Unlock()
-		return fmt.Errorf("cannot go offline from state %s", st)
+		if closing {
+			return nil
+		}
+		return fmt.Errorf("already offline")
 	}
 	s.state = StateOfflineProcessing
-	cancel := s.cancel
-	done := s.done
+	r.cancel()
 	s.mu.Unlock()
 
-	cancel()
-	<-done // wait for online goroutine to exit
-
-	s.performOffline()
-	s.setState(StateOffline)
-	log.Info("Offline")
-	return nil
+	<-r.done
+	return r.err
 }
 
-// onlineLoop is the main authentication and keep-alive loop.
-func (s *Session) onlineLoop(ctx context.Context) {
-	defer close(s.done)
+// Never let a late heartbeat or a retry overwrite a pending stop.
+func (s *Session) updateState(st State) {
+	s.mu.Lock()
+	changed := s.state != StateOfflineProcessing && s.state != st
+	if changed {
+		s.state = st
+	}
+	s.mu.Unlock()
+	if changed && st == StateOnline {
+		log.Info("Online")
+	}
+}
 
-	for {
+func (s *Session) onlineLoop(ctx context.Context, r *run) {
+	defer func() {
+		r.cancel()
+		s.mu.Lock()
+		s.active, s.state = nil, StateOffline
+		close(r.done)
+		s.mu.Unlock()
+	}()
+
+	if ctx.Err() != nil {
+		return // canceled before any protocol exchange
+	}
+	for ctx.Err() == nil {
 		err := s.performOnline(ctx)
-		if err != nil {
-			log.Error("Go online failed", "err", err)
-		}
-
-		// Check if we were asked to go offline
 		if ctx.Err() != nil {
-			return
+			break
 		}
-
-		if !s.cfg.General.AutoRedial {
-			s.setState(StateOffline)
-			return
+		log.Error("Connection failed", "err", err)
+		if !s.autoRedial || authRejected(err) {
+			break
 		}
-
-		log.Info("Connection broken, retrying in 5 seconds")
+		s.updateState(StateOnlineProcessing)
+		log.Info("Retrying connection", "delay", redialDelay)
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(redialDelay):
 		}
+	}
+
+	s.updateState(StateOfflineProcessing)
+	r.err = s.performOffline()
+	if r.err != nil && ctx.Err() == nil {
+		log.Warn("Logout failed", "err", r.err)
 	}
 }
 
-// performOnline runs a single online attempt: EAP + DrCOM login + keep-alive.
+// Retrying unchanged credentials cannot fix an explicit account rejection.
+func authRejected(err error) bool {
+	if errors.Is(err, eap.ErrAuthFailure) {
+		return true
+	}
+	var failure *drcom.FailureInfo
+	if !errors.As(err, &failure) {
+		return false
+	}
+	switch failure.Reason {
+	case drcom.FailWrongPassword, drcom.FailWrongMAC, drcom.FailNoMoney:
+		return true
+	}
+	return false
+}
+
 func (s *Session) performOnline(ctx context.Context) error {
-	gwMAC := s.gatewayMAC()
-
-	// EAP authentication (mode != 1 means dormitory, needs EAP)
-	if s.cfg.General.Mode != 1 {
-		// Send logoff first to clear stale state
-		if s.cfg.Remote.UseBroadcast {
-			s.eap.Logoff(nearestMAC)
-			s.eap.Logoff(nearestMAC)
-		} else {
-			s.eap.Logoff(s.cfg.Remote.MAC)
-			s.eap.Logoff(s.cfg.Remote.MAC)
+	if s.eap != nil {
+		// Clear stale switch state before sending Start.
+		for range 2 {
+			if err := s.eap.SendLogoff(s.logoffMAC); err != nil {
+				log.Warn("Clearing previous EAP state failed", "err", err)
+			}
 		}
-
-		if err := s.eap.Start(gwMAC); err != nil {
-			return fmt.Errorf("eap start: %w", err)
-		}
-		if err := s.eap.ResponseIdentity(gwMAC); err != nil {
-			return fmt.Errorf("eap identity: %w", err)
-		}
-		if err := s.eap.ResponseMD5Challenge(gwMAC); err != nil {
-			return fmt.Errorf("eap md5: %w", err)
+		if err := s.eap.Authenticate(ctx, s.gatewayMAC); err != nil {
+			return err
 		}
 	}
-
-	// DrCOM login
-	if s.cfg.General.Mode <= 1 {
-		if err := s.u31.StartRequest(); err != nil {
-			return fmt.Errorf("drcom start: %w", err)
-		}
-		if _, err := s.u31.SendLoginAuth(); err != nil {
+	if s.u31 != nil {
+		if err := s.u31.Login(ctx); err != nil {
 			return fmt.Errorf("drcom login: %w", err)
 		}
+	} else {
+		s.dealer.ResetKeepAlive()
 	}
 
-	// Keep-alive loop
-	return s.keepAliveLoop(ctx)
-}
-
-// keepAliveLoop runs the periodic keep-alive packets.
-func (s *Session) keepAliveLoop(ctx context.Context) error {
 	for {
-		if ctx.Err() != nil {
-			return nil
+		if err := s.dealer.KeepAlive(ctx); err != nil {
+			return fmt.Errorf("keep alive: %w", err)
 		}
-
-		var err error
-		if s.cfg.General.Mode <= 1 {
-			if _, err = s.u31.SendAliveRequest(); err != nil {
-				return fmt.Errorf("alive request: %w", err)
-			}
-			if err = s.u31.SendAlivePkt1(); err != nil {
-				return fmt.Errorf("alive pkt1: %w", err)
-			}
-			if err = s.u31.SendAlivePkt2(); err != nil {
-				return fmt.Errorf("alive pkt2: %w", err)
-			}
-		} else {
-			if err = s.u62.SendAlivePkt1(); err != nil {
-				return fmt.Errorf("alive pkt1: %w", err)
-			}
-			if err = s.u62.SendAlivePkt2(); err != nil {
-				return fmt.Errorf("alive pkt2: %w", err)
-			}
-		}
-
-		s.setState(StateOnline)
-
+		s.updateState(StateOnline)
 		select {
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		case <-time.After(keepAliveInterval):
 		}
 	}
 }
 
-// performOffline sends logout packets.
-func (s *Session) performOffline() {
-	if s.cfg.General.Mode <= 1 && s.u31 != nil {
-		s.u31.SendAliveRequest()
-		s.u31.StartRequest()
-		s.u31.SendLogoutAuth()
+func (s *Session) performOffline() error {
+	var err error
+	if s.u31 != nil {
+		// The online context has been canceled. Bound the fresh logout exchange.
+		ctx, cancel := context.WithTimeout(context.Background(), logoutTimeout)
+		err = s.u31.Logout(ctx)
+		cancel()
 	}
-
-	// EAP logoff for dormitory modes (0 and 2)
-	if s.cfg.General.Mode == 0 || s.cfg.General.Mode == 2 {
-		if s.cfg.Remote.UseBroadcast {
-			s.eap.Logoff(broadcastMAC)
-			s.eap.Logoff(nearestMAC)
-		} else {
-			s.eap.Logoff(s.cfg.Remote.MAC)
+	if s.eap != nil {
+		err = errors.Join(err, s.eap.SendLogoff(s.gatewayMAC))
+		if !bytes.Equal(s.gatewayMAC, s.logoffMAC) {
+			err = errors.Join(err, s.eap.SendLogoff(s.logoffMAC))
 		}
 	}
+	return err
 }

@@ -6,6 +6,9 @@
 *.dylib
 easydrcom-go
 
+# Local credentials
+/config.local.yaml
+
 # Test binary
 *.test
 

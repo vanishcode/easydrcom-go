@@ -1,12 +1,13 @@
 package drcom
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
 	"time"
 
-	"github.com/vanishcode/easydrcom-go/protocol/udp"
 	"github.com/vanishcode/easydrcom-go/util"
 )
 
@@ -14,416 +15,239 @@ var u31Log = util.NewLogger(util.SectionU31)
 
 // U31Dealer implements the DrCOM U31.R0 protocol (full login + keep-alive).
 type U31Dealer struct {
-	udp           *udp.Dealer
+	*keepAlive
 	localMAC      net.HardwareAddr
-	localIP       net.IP
 	username      string
 	password      string
 	hostname      string
 	kernelVersion string
 
-	// State
-	challenge     []byte
-	loginMD5A     []byte
-	authInfo      []byte
-	totalTime     uint32
-	totalFlux     uint32
-	balance       uint32
-	onlineTime    uint32
-	clientVersion [2]byte
-	pktID         byte
-	misc1Flux     uint32
-	misc3Flux     uint32
+	challenge []byte
+	loginMD5A []byte
+	authInfo  []byte
 }
 
-// NewU31Dealer creates a U31 dealer.
 func NewU31Dealer(mac net.HardwareAddr, ip net.IP, username, password, gatewayIP string, gatewayPort int, hostname, kernelVersion string, udpTimeout int) (*U31Dealer, error) {
-	u, err := udp.NewDealer(gatewayIP, gatewayPort, ip.String(), udpTimeout)
+	if len(mac) != 6 {
+		return nil, fmt.Errorf("U31 requires a 6-byte MAC address")
+	}
+	if len(username) == 0 || len(username) > 36 {
+		return nil, fmt.Errorf("U31 username must be 1-36 bytes")
+	}
+	k, err := newKeepAlive(ip, gatewayIP, gatewayPort, udpTimeout)
 	if err != nil {
 		return nil, err
 	}
 
 	return &U31Dealer{
-		udp:           u,
-		localMAC:      mac,
-		localIP:       ip.To4(),
+		keepAlive:     k,
+		localMAC:      bytes.Clone(mac),
 		username:      username,
 		password:      password,
 		hostname:      hostname,
 		kernelVersion: kernelVersion,
-		clientVersion: DefaultClientVersion,
 	}, nil
 }
 
-// Close closes the underlying UDP connection.
-func (d *U31Dealer) Close() error {
-	return d.udp.Close()
+// Login starts a fresh session. Never reuse authentication data on redial.
+func (d *U31Dealer) Login(ctx context.Context) error {
+	d.reset()
+	if err := d.startRequest(ctx); err != nil {
+		return err
+	}
+	_, err := d.sendLoginAuth(ctx)
+	return err
 }
 
-// StartRequest sends a start request and extracts the challenge.
-func (d *U31Dealer) StartRequest() error {
-	u31Log.Info("Start Request")
-	pkt := BuildStartRequest()
+func (d *U31Dealer) reset() {
+	d.challenge, d.loginMD5A, d.authInfo = nil, nil, nil
+	d.ResetKeepAlive()
+}
 
-	recv, err := d.udp.SendWithRetry(pkt)
+// The gateway may send a notification in place of a challenge or alive reply.
+func (d *U31Dealer) request(ctx context.Context, pkt []byte) ([]byte, error) {
+	const maxNotifications = 2
+	for attempt := 0; ; attempt++ {
+		recv, err := d.udp.SendWithRetryContext(ctx, pkt)
+		if err != nil {
+			return nil, err
+		}
+		if recv[0] != CodeNotification {
+			return recv, nil
+		}
+		if attempt == maxNotifications {
+			return nil, fmt.Errorf("too many gateway notifications")
+		}
+	}
+}
+
+func (d *U31Dealer) StartRequest() error {
+	return d.startRequest(context.Background())
+}
+
+func (d *U31Dealer) startRequest(ctx context.Context) error {
+	d.challenge = nil
+	recv, err := d.request(ctx, BuildStartRequest())
 	if err != nil {
 		return fmt.Errorf("start request: %w", err)
 	}
-
-	if recv[0] == CodeNotification {
-		u31Log.Info("Received Notification, retrying Start Request")
-		return d.StartRequest()
-	}
-
-	challenge, err := ParseStartResponse(recv)
-	if err != nil {
-		return err
-	}
-
-	u31Log.Info("Gateway returns: Start Response")
-	d.challenge = challenge
-	return nil
+	d.challenge, err = ParseStartResponse(recv)
+	return err
 }
 
-// SendLoginAuth builds and sends the login auth packet.
 func (d *U31Dealer) SendLoginAuth() (*LoginResult, error) {
+	return d.sendLoginAuth(context.Background())
+}
+
+func (d *U31Dealer) sendLoginAuth(ctx context.Context) (*LoginResult, error) {
+	d.loginMD5A, d.authInfo = nil, nil
 	if len(d.challenge) == 0 {
 		return nil, fmt.Errorf("no challenge available")
 	}
 
-	u31Log.Info("Send Login Auth")
-
-	pkt := d.buildLoginPacket(CodeLoginAuth)
-
-	u31Log.Debug("login packet", "dump", util.HexDump(pkt))
-
-	recv, err := d.udp.SendWithRetry(pkt)
+	pkt := d.buildLoginPacket()
+	recv, err := d.udp.SendWithRetryContext(ctx, pkt)
 	if err != nil {
 		return nil, fmt.Errorf("login auth: %w", err)
 	}
-
-	u31Log.Debug("login response", "dump", util.HexDump(recv))
 
 	result, err := ParseLoginResponse(recv)
 	if err != nil {
 		return nil, err
 	}
 
-	d.authInfo = result.AuthInfo
-	d.totalTime = result.TotalTime
-	d.totalFlux = result.TotalFlux
-	d.balance = result.Balance
-
+	d.loginMD5A = bytes.Clone(pkt[4:20])
+	d.authInfo = bytes.Clone(result.AuthInfo)
 	u31Log.Info("Login auth succeeded",
 		"usedTime", fmt.Sprintf("%d min", result.TotalTime),
 		"usedFlux", fmt.Sprintf("%.2f MB", float64(result.TotalFlux)/1024.0),
 		"balance", fmt.Sprintf("%.2f RMB", float64(result.Balance)/100.0))
-
 	return result, nil
 }
 
-// SendAliveRequest sends the 0xFF alive request packet.
+// KeepAlive refreshes U31 authentication before the shared misc exchange.
+func (d *U31Dealer) KeepAlive(ctx context.Context) error {
+	if _, err := d.sendAliveRequest(ctx); err != nil {
+		return err
+	}
+	return d.keepAlive.KeepAlive(ctx)
+}
+
 func (d *U31Dealer) SendAliveRequest() (*AliveInfo, error) {
-	if len(d.loginMD5A) == 0 || len(d.authInfo) == 0 {
+	return d.sendAliveRequest(context.Background())
+}
+
+func (d *U31Dealer) sendAliveRequest(ctx context.Context) (*AliveInfo, error) {
+	if len(d.authInfo) == 0 {
 		return nil, fmt.Errorf("not authenticated")
 	}
-
-	u31Log.Info("Send Alive Request")
-
-	pkt := make([]byte, 0, 38)
-	pkt = append(pkt, CodeAliveRequest)
-	pkt = append(pkt, d.loginMD5A...)
-	pkt = append(pkt, 0x00, 0x00, 0x00) // padding
-	pkt = append(pkt, d.authInfo...)
-	// timestamp (2 bytes, seconds within day)
-	now := uint16(time.Now().Unix() % 86400)
-	pkt = append(pkt, byte(now), byte(now>>8))
-
-	recv, err := d.udp.SendWithRetry(pkt)
+	pkt := make([]byte, 38)
+	pkt[0] = CodeAliveRequest
+	copy(pkt[1:17], d.loginMD5A)
+	copy(pkt[20:36], d.authInfo)
+	binary.LittleEndian.PutUint16(pkt[36:], uint16(time.Now().Unix()%86400))
+	recv, err := d.request(ctx, pkt)
 	if err != nil {
 		return nil, fmt.Errorf("alive request: %w", err)
 	}
-
-	if recv[0] == CodeNotification {
-		u31Log.Info("Received Notification, retrying Alive Request")
-		return d.SendAliveRequest()
-	}
-
 	info, err := ParseAliveResponse(recv)
 	if err != nil {
 		return nil, err
 	}
-
-	d.onlineTime = info.OnlineTime
-	d.totalTime = info.TotalTime
-	d.totalFlux = info.TotalFlux
-	d.balance = info.Balance
-
 	u31Log.Info("Keep alive succeeded",
 		"onlineTime", fmt.Sprintf("%d s", info.OnlineTime),
 		"usedTime", fmt.Sprintf("%d min", info.TotalTime),
 		"usedFlux", fmt.Sprintf("%.2f MB", float64(info.TotalFlux)/1024.0),
 		"balance", fmt.Sprintf("%.4f RMB", float64(info.Balance)/10000.0))
-
 	return info, nil
 }
 
-// SendAlivePkt1 sends keep-alive misc packet 1 (step 0x01).
-func (d *U31Dealer) SendAlivePkt1() error {
-	return d.sendAlivePkt1(0)
-}
-
-func (d *U31Dealer) sendAlivePkt1(retryCount int) error {
-	u31Log.Info("Send Alive Packet 1")
-
-	pkt := make([]byte, 40)
-	pkt[0] = CodeMisc
-	pkt[1] = d.pktID
-	pkt[2] = 0x28
-	pkt[3] = 0x00
-	pkt[4] = 0x0B
-	pkt[5] = MiscStep1
-	copy(pkt[6:8], d.clientVersion[:])
-	pkt[8] = 0xDE
-	pkt[9] = 0xAD
-	// bytes 10-13: timestamp (0)
-	// bytes 14-15: unknown (0)
-	binary.LittleEndian.PutUint32(pkt[16:20], d.misc1Flux)
-	// bytes 20-27: unknown (0)
-	// bytes 28-31: client IP fixed 0.0.0.0
-	// bytes 32-39: unknown (0)
-
-	recv, err := d.udp.SendWithRetry(pkt)
+// Logout uses a new challenge, even if the final keep-alive fails.
+func (d *U31Dealer) Logout(ctx context.Context) error {
+	defer d.reset()
+	if len(d.authInfo) == 0 {
+		return nil
+	}
+	// Leave time for the actual logout if the gateway has stopped responding.
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err := d.sendAliveRequest(probe)
+	cancel()
 	if err != nil {
-		return fmt.Errorf("alive pkt1: %w", err)
+		u31Log.Warn("Final keep-alive failed", "err", err)
 	}
-
-	if recv[0] != CodeMisc {
-		return fmt.Errorf("alive pkt1: unexpected code 0x%02x", recv[0])
+	if err := d.startRequest(ctx); err != nil {
+		return err
 	}
-
-	if recv[5] == MiscFile {
-		u31Log.Info("Received Misc File, retrying")
-		copy(d.clientVersion[:], recv[6:8])
-		if retryCount < 10 {
-			return d.sendAlivePkt1(retryCount + 1)
-		}
-		return fmt.Errorf("alive pkt1: too many File retries")
-	}
-
-	u31Log.Info("Gateway returns: Response for Alive Packet 1")
-	d.pktID++
-	if len(recv) >= 20 {
-		d.misc3Flux = binary.LittleEndian.Uint32(recv[16:20])
-	}
-	return nil
+	return d.sendLogoutAuth(ctx)
 }
 
-// SendAlivePkt2 sends keep-alive misc packet 2 (step 0x03).
-func (d *U31Dealer) SendAlivePkt2() error {
-	u31Log.Info("Send Alive Packet 2")
-
-	pkt := make([]byte, 40)
-	pkt[0] = CodeMisc
-	pkt[1] = d.pktID
-	pkt[2] = 0x28
-	pkt[3] = 0x00
-	pkt[4] = 0x0B
-	pkt[5] = MiscStep3
-	copy(pkt[6:8], d.clientVersion[:])
-	pkt[8] = 0xDE
-	pkt[9] = 0xAD
-	// bytes 10-13: timestamp (0)
-	// bytes 14-15: unknown (0)
-	binary.LittleEndian.PutUint32(pkt[16:20], d.misc3Flux)
-	// bytes 20-27: unknown (0)
-	copy(pkt[28:32], d.localIP) // Client IP
-	// bytes 32-39: unknown (0)
-
-	recv, err := d.udp.SendWithRetry(pkt)
-	if err != nil {
-		return fmt.Errorf("alive pkt2: %w", err)
-	}
-
-	if recv[0] != CodeMisc {
-		return fmt.Errorf("alive pkt2: unexpected code 0x%02x", recv[0])
-	}
-
-	u31Log.Info("Gateway returns: Response for Alive Packet 2")
-	d.pktID++
-	if len(recv) >= 20 {
-		d.misc1Flux = binary.LittleEndian.Uint32(recv[16:20])
-	}
-	return nil
-}
-
-// SendLogoutAuth sends the logout auth packet.
 func (d *U31Dealer) SendLogoutAuth() error {
+	defer d.reset()
+	return d.sendLogoutAuth(context.Background())
+}
+
+func (d *U31Dealer) sendLogoutAuth(ctx context.Context) error {
 	if len(d.challenge) == 0 || len(d.authInfo) == 0 {
 		return fmt.Errorf("not authenticated")
 	}
-
-	u31Log.Info("Send Logout Auth")
-
-	pkt := d.buildLogoutPacket()
-
-	recv, err := d.udp.SendWithRetry(pkt)
+	recv, err := d.udp.SendWithRetryContext(ctx, d.buildLogoutPacket())
 	if err != nil {
 		return fmt.Errorf("logout auth: %w", err)
 	}
-
 	if recv[0] != CodeLoginSuccess {
 		return fmt.Errorf("logout failed: code 0x%02x", recv[0])
 	}
-
-	u31Log.Info("Logged out")
-	d.reset()
 	return nil
 }
 
-// reset clears all session state.
-func (d *U31Dealer) reset() {
-	d.challenge = nil
-	d.loginMD5A = nil
-	d.authInfo = nil
-	d.totalTime = 0
-	d.totalFlux = 0
-	d.balance = 0
-	d.onlineTime = 0
-	d.pktID = 0
-	d.misc1Flux = 0
-	d.misc3Flux = 0
+// Login and logout share the first 64 bytes, including the zero-padded
+// username, two configuration bytes and the masked MAC address.
+func (d *U31Dealer) putAuthHeader(pkt []byte, code byte) {
+	pkt[0], pkt[1], pkt[3] = code, 1, byte(len(d.username)+20)
+	input := make([]byte, 0, 2+len(d.challenge)+len(d.password))
+	input = append(input, code, 1)
+	input = append(input, d.challenge...)
+	digest := util.MD5Sum(append(input, d.password...))
+	copy(pkt[4:20], digest[:])
+	copy(pkt[20:56], d.username)
+	for i, b := range d.localMAC {
+		pkt[58+i] = b ^ digest[i]
+	}
 }
 
-// buildLoginPacket constructs the login/logout auth packet.
-func (d *U31Dealer) buildLoginPacket(code byte) []byte {
-	pkt := make([]byte, 0, 334)
+func (d *U31Dealer) buildLoginPacket() []byte {
+	pkt := make([]byte, 330)
+	d.putAuthHeader(pkt, CodeLoginAuth)
 
-	// Header: Code, Type, EOF, UserNameLength+20
-	usernameLen := len(d.username)
-	if usernameLen > 36 {
-		usernameLen = 36
-	}
-	pkt = append(pkt, code, 0x01, 0x00, byte(usernameLen+20))
+	// MD5B covers the password, challenge and four trailing zeros.
+	input := make([]byte, 0, 1+len(d.password)+len(d.challenge)+4)
+	input = append(input, 1)
+	input = append(input, d.password...)
+	input = append(input, d.challenge...)
+	md5b := util.MD5Sum(append(input, 0, 0, 0, 0))
+	copy(pkt[64:80], md5b[:])
+	pkt[80] = 1 // one of four NIC slots
+	copy(pkt[81:85], d.localIP)
 
-	// MD5A = MD5(code + type + challenge + password)
-	md5aInput := []byte{code, 0x01}
-	md5aInput = append(md5aInput, d.challenge...)
-	md5aInput = append(md5aInput, d.password...)
-	md5a := util.MD5Sum(md5aInput)
-	d.loginMD5A = md5a[:]
-	pkt = append(pkt, md5a[:]...)
+	// The tail is used only for the checksum, then overwritten on the wire.
+	copy(pkt[97:101], md5ChecksumTail)
+	checksum := util.MD5Sum(pkt[:101])
+	copy(pkt[97:105], checksum[:8])
+	pkt[105] = 1 // IP Dog
+	copy(pkt[110:142], d.hostname)
+	// DNS, DHCP and OS fields are zero except for the final OS marker.
+	pkt[181] = 2
+	copy(pkt[182:214], d.kernelVersion)
 
-	// Username (36 bytes, padded)
-	usernameBlock := make([]byte, 36)
-	copy(usernameBlock, d.username)
-	pkt = append(pkt, usernameBlock...)
-
-	// Config bytes
-	pkt = append(pkt, 0x00, 0x00)
-
-	// MAC XOR MD5A
-	for i := 0; i < 6; i++ {
-		pkt = append(pkt, d.localMAC[i]^md5a[i])
-	}
-
-	// MD5B = MD5(0x01 + password + challenge + 0x00*4)
-	md5bInput := []byte{0x01}
-	md5bInput = append(md5bInput, d.password...)
-	md5bInput = append(md5bInput, d.challenge...)
-	md5bInput = append(md5bInput, 0x00, 0x00, 0x00, 0x00)
-	md5b := util.MD5Sum(md5bInput)
-	pkt = append(pkt, md5b[:]...)
-
-	// NIC count + IPs
-	pkt = append(pkt, 0x01) // 1 NIC
-	pkt = append(pkt, d.localIP...)
-	pkt = append(pkt, make([]byte, 12)...) // 3 more NICs
-
-	// Checksum1 = MD5(pkt_so_far + [0x14, 0x00, 0x07, 0x0b])
-	checksumInput := make([]byte, len(pkt))
-	copy(checksumInput, pkt)
-	checksumInput = append(checksumInput, md5ChecksumTail...)
-	checksum1 := util.MD5Sum(checksumInput)
-	pkt = append(pkt, checksum1[:8]...) // only first 8 bytes
-
-	// IP Dog + Fill
-	pkt = append(pkt, 0x01)
-	pkt = append(pkt, make([]byte, 4)...)
-
-	// Hostname (32 bytes, padded)
-	hostnameBlock := make([]byte, 32)
-	copy(hostnameBlock, d.hostname)
-	pkt = append(pkt, hostnameBlock...)
-
-	// DNS + DHCP + DNS2 + Fill
-	pkt = append(pkt, make([]byte, 4)...) // Primary DNS
-	pkt = append(pkt, make([]byte, 4)...) // DHCP
-	pkt = append(pkt, make([]byte, 4)...) // Secondary DNS
-	pkt = append(pkt, make([]byte, 8)...) // Fill
-
-	// OS info
-	pkt = append(pkt, make([]byte, 4)...)     // Unknown1
-	pkt = append(pkt, make([]byte, 4)...)     // OS major
-	pkt = append(pkt, make([]byte, 4)...)     // OS minor
-	pkt = append(pkt, make([]byte, 4)...)     // OS build
-	pkt = append(pkt, 0x00, 0x00, 0x00, 0x02) // Unknown2
-
-	// Kernel version (32 bytes, padded)
-	kvBlock := make([]byte, 32)
-	copy(kvBlock, d.kernelVersion)
-	pkt = append(pkt, kvBlock...)
-
-	// Fill 96 bytes
-	pkt = append(pkt, make([]byte, 96)...)
-
-	// Checksum2 = [0x0a, 0x00, 0x02, 0x0c] + checksum1[10:14] + [0x00, 0x00]
-	pkt = append(pkt, 0x0a, 0x00, 0x02, 0x0c)
-	pkt = append(pkt, checksum1[10:14]...)
-	pkt = append(pkt, 0x00, 0x00)
-
-	// MAC
-	pkt = append(pkt, d.localMAC[:6]...)
-
-	// Auto_Logout, Multicast_Mode, Unknown
-	pkt = append(pkt, 0x00, 0x00, 0x00, 0x00)
-
+	copy(pkt[310:314], []byte{0x0a, 0x00, 0x02, 0x0c})
+	copy(pkt[314:318], checksum[10:14])
+	copy(pkt[320:326], d.localMAC)
 	return pkt
 }
 
-// buildLogoutPacket constructs the logout auth packet (code 0x06).
 func (d *U31Dealer) buildLogoutPacket() []byte {
-	pkt := make([]byte, 0, 80)
-
-	usernameLen := len(d.username)
-	if usernameLen > 36 {
-		usernameLen = 36
-	}
-	pkt = append(pkt, CodeLogoutAuth, 0x01, 0x00, byte(usernameLen+20))
-
-	// MD5A with logout code
-	md5aInput := []byte{CodeLogoutAuth, 0x01}
-	md5aInput = append(md5aInput, d.challenge...)
-	md5aInput = append(md5aInput, d.password...)
-	md5a := util.MD5Sum(md5aInput)
-	d.loginMD5A = md5a[:]
-	pkt = append(pkt, md5a[:]...)
-
-	// Username (36 bytes)
-	usernameBlock := make([]byte, 36)
-	copy(usernameBlock, d.username)
-	pkt = append(pkt, usernameBlock...)
-
-	// Config
-	pkt = append(pkt, 0x00, 0x00)
-
-	// MAC XOR MD5A
-	for i := 0; i < 6; i++ {
-		pkt = append(pkt, d.localMAC[i]^md5a[i])
-	}
-
-	// Auth info
-	pkt = append(pkt, d.authInfo...)
-
+	pkt := make([]byte, 80)
+	d.putAuthHeader(pkt, CodeLogoutAuth)
+	copy(pkt[64:], d.authInfo)
 	return pkt
 }

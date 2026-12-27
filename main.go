@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/vanishcode/easydrcom-go/config"
 	"github.com/vanishcode/easydrcom-go/session"
@@ -28,21 +31,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	log.Info("Config loaded",
-		"user", cfg.General.UserName,
-		"mode", cfg.General.Mode,
-		"nic", cfg.Local.NIC,
-		"ip", cfg.Local.IP,
-		"mac", cfg.Local.MAC)
+	log.Info("Config loaded", "mode", cfg.General.Mode, "nic", cfg.Local.NIC)
 
 	sess, err := session.New(cfg)
 	if err != nil {
 		log.Error("Failed to initialize session", "err", err)
 		os.Exit(1)
 	}
-	defer sess.Close()
-
-	log.Info("Initialization done")
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
 
 	if cfg.General.AutoOnline {
 		log.Info("Auto-connecting...")
@@ -54,55 +52,38 @@ func main() {
 	}
 
 	fmt.Println("Commands: online, offline, quit, help")
-	scanner := bufio.NewScanner(os.Stdin)
+	// Stdin may block indefinitely. Keep shutdown on the main goroutine so
+	// EOF, quit and signals all wait for the same cleanup before exiting.
+	done := make(chan struct{})
+	go func() {
+		commandLoop(os.Stdin, sess)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-signals:
+	}
+	sess.Close()
+	fmt.Println("Bye!")
+}
+
+func commandLoop(input io.Reader, sess *session.Session) {
+	scanner := bufio.NewScanner(input)
 	for scanner.Scan() {
 		cmd := strings.TrimSpace(scanner.Text())
 		switch cmd {
 		case "online":
-			state := sess.GetState()
-			switch state {
-			case session.StateOnline:
-				fmt.Println("Already online!")
-			case session.StateOnlineProcessing:
-				fmt.Println("Online processing...")
-			case session.StateOfflineProcessing:
-				fmt.Println("Offline processing...")
-			case session.StateOffline:
-				log.Info("Going online...")
-				if err := sess.GoOnline(); err != nil {
-					log.Error("Failed to go online", "err", err)
-				}
+			if err := sess.GoOnline(); err != nil {
+				log.Warn("Failed to go online", "err", err)
 			}
-
 		case "offline":
-			state := sess.GetState()
-			switch state {
-			case session.StateOffline:
-				fmt.Println("Not online.")
-			case session.StateOnlineProcessing:
-				fmt.Println("Online processing, please wait...")
-			case session.StateOfflineProcessing:
-				fmt.Println("Already going offline...")
-			case session.StateOnline:
-				log.Info("Going offline...")
-				if err := sess.GoOffline(); err != nil {
-					log.Error("Failed to go offline", "err", err)
-				}
+			if err := sess.GoOffline(); err != nil {
+				log.Warn("Failed to go offline", "err", err)
+			} else {
+				log.Info("Offline")
 			}
-
 		case "quit":
-			state := sess.GetState()
-			if state == session.StateOnlineProcessing || state == session.StateOfflineProcessing {
-				fmt.Println("Please wait for processing to finish.")
-				continue
-			}
-			if state == session.StateOnline {
-				log.Info("Going offline before quit...")
-				sess.GoOffline()
-			}
-			fmt.Println("Bye!")
 			return
-
 		case "help":
 			fmt.Println("EasyDrcom-Go v0.9 - Go rewrite of EasyDrcom for HITwh")
 			fmt.Println("Commands:")
@@ -117,5 +98,8 @@ func main() {
 		default:
 			fmt.Printf("Unknown command: %s\n", cmd)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Error("Reading commands failed", "err", err)
 	}
 }
